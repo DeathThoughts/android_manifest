@@ -1,0 +1,118 @@
+name: A55x AERA Alpha vendor_boot build
+on:
+  push:
+    branches: [a55x-bringup]
+    paths: ['.github/workflows/a55x-build.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: a55x-aera-build
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      USE_CCACHE: '0'
+      CCACHE_DISABLE: '1'
+      LC_ALL: C.UTF-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare Android build host
+        run: |
+          set -euxo pipefail
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache /usr/local/.ghcup
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bc bison build-essential ccache curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf lib32z1-dev libelf-dev liblz4-tool libncurses-dev libssl-dev libxml2-utils lzop rsync unzip xz-utils zip zlib1g-dev zstd python3 python-is-python3 openjdk-17-jdk-headless
+          mkdir -p "$HOME/bin" "$GITHUB_WORKSPACE/evidence" "$GITHUB_WORKSPACE/source"
+          curl -fL --retry 3 https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          git config --global user.name 'A55x AERA CI'
+          git config --global user.email 'actions@users.noreply.github.com'
+          df -h | tee "$GITHUB_WORKSPACE/evidence/disk-before-sync.txt"
+      - name: Sync AERA Android 16 minimal manifest
+        working-directory: source
+        run: |
+          set -euxo pipefail
+          repo init -u https://github.com/DeathThoughts/android_manifest.git -b "$GITHUB_SHA" --depth=1 --no-use-superproject --no-clone-bundle
+          repo manifest -o "$GITHUB_WORKSPACE/evidence/manifest-before-sync.xml"
+          repo sync -c --no-tags --no-clone-bundle --fail-fast -j4 2>&1 | tee "$GITHUB_WORKSPACE/evidence/sync.log"
+          repo manifest -r -o "$GITHUB_WORKSPACE/evidence/manifest-locked.xml"
+          df -h | tee "$GITHUB_WORKSPACE/evidence/disk-after-sync.txt"
+      - name: Import and adapt pinned A55 device source
+        working-directory: source
+        run: |
+          set -euxo pipefail
+          mkdir -p device/samsung/a55x
+          git -C device/samsung/a55x init
+          git -C device/samsung/a55x fetch --depth=1 https://gitlab.com/OrangeFox/device/a55x.git 74c527ad31fbee259b0f8102dc07ab8dbe4007bf
+          git -C device/samsung/a55x checkout --detach FETCH_HEAD
+          test "$(git -C bootable/recovery rev-parse HEAD)" = 1cabc50919d2587ba986f679f946f52963130fc1
+          python3 "$GITHUB_WORKSPACE/tools/a55x/adapt-tree.py" device/samsung/a55x bootable/recovery/aera_config.mk --report "$GITHUB_WORKSPACE/evidence/adaptation.json"
+          git -C device/samsung/a55x diff --check
+          git -C device/samsung/a55x diff --binary > "$GITHUB_WORKSPACE/evidence/a55x-aera.patch"
+          git -C device/samsung/a55x ls-files -s > "$GITHUB_WORKSPACE/evidence/device-source-files.txt"
+      - name: Compile AERA for A55x
+        working-directory: source
+        run: |
+          set -eo pipefail
+          source build/envsetup.sh
+          lunch twrp_a55x-bp2a-eng 2>&1 | tee "$GITHUB_WORKSPACE/evidence/lunch.log"
+          m -j4 adbd vendorbootimage 2>&1 | tee "$GITHUB_WORKSPACE/evidence/build.log"
+      - name: Verify vendor_boot image format and size
+        working-directory: source
+        run: |
+          set -euxo pipefail
+          image=out/target/product/a55x/vendor_boot.img
+          test -s "$image"
+          python3 - "$image" <<'PY' | tee "$GITHUB_WORKSPACE/evidence/image-verification.txt"
+          import pathlib, struct, sys
+          p = pathlib.Path(sys.argv[1])
+          b = p.read_bytes()
+          assert len(b) <= 67108864, "vendor_boot exceeds partition size"
+          assert b[:8] == b"VNDRBOOT", "not a vendor boot image"
+          version, page, _, _, ramdisk = struct.unpack_from("<5I", b, 8)
+          assert version == 4 and page in (2048,4096), (version,page)
+          hdr,dtb = struct.unpack_from("<2I", b,2096)
+          table,n,entry,bootconfig = struct.unpack_from("<4I", b,2112)
+          assert hdr == 2128 and n >= 1 and entry >= 108 and table >= n*entry
+          align=lambda x: (x+page-1)//page*page
+          base=align(hdr)
+          tbl=base+align(ramdisk)+align(dtb)
+          assert tbl+table <= len(b)
+          recovery=[]
+          for i in range(n):
+              size,off,kind=struct.unpack_from("<3I",b,tbl+i*entry)
+              name=b[tbl+i*entry+12:tbl+i*entry+44].split(b"\0",1)[0]
+              assert size>0 and off+size<=ramdisk
+              assert b[base+off:base+off+4]==b"\x28\xb5\x2f\xfd", (name,"not Zstd")
+              print("fragment",i,name,kind,size,off)
+              if kind==2: recovery.append(name)
+          assert recovery, "missing recovery fragment"
+          print("vendor_boot v4:",len(b),"bytes; header",hdr,"page",page,"dtb",dtb,"bootconfig",bootconfig)
+          PY
+          mkdir -p "$GITHUB_WORKSPACE/experimental-image"
+          cp "$image" "$GITHUB_WORKSPACE/experimental-image/"
+          cd "$GITHUB_WORKSPACE/experimental-image"
+          sha256sum vendor_boot.img > SHA256SUMS
+          printf '%s\n' 'EXPERIMENTAL: NOT TESTED ON HARDWARE. Do not install until module profiles, firmware and recovery security checks have been reviewed. No slot switch or automatic updater is authorized.' > README.txt
+      - name: Upload compile diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: a55x-aera-build-diagnostics
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload experimental image after structural checks
+        uses: actions/upload-artifact@v4
+        with:
+          name: AERA-A55X-Alpha-UNTESTED
+          path: experimental-image/
+          if-no-files-found: error
+          retention-days: 14
