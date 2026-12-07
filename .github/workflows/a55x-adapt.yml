@@ -1,0 +1,76 @@
+name: A55x AERA device adaptation
+on:
+  push:
+    branches: [a55x-bringup]
+    paths: ['tools/a55x/**', '.github/workflows/a55x-adapt.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  adapt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Materialize pinned source tree
+        run: |
+          set -euo pipefail
+          mkdir -p work evidence
+          git init work/a55x
+          git -C work/a55x fetch --depth=1 https://gitlab.com/OrangeFox/device/a55x.git 74c527ad31fbee259b0f8102dc07ab8dbe4007bf
+          git -C work/a55x checkout --detach FETCH_HEAD
+          git init work/recovery
+          git -C work/recovery fetch --depth=1 https://github.com/DeathThoughts/android_bootable_recovery.git 1cabc50919d2587ba986f679f946f52963130fc1
+          git -C work/recovery checkout --detach FETCH_HEAD
+      - name: Adapt and check actual Make configuration
+        run: |
+          set -euo pipefail
+          python3 tools/a55x/adapt-tree.py work/a55x work/recovery/aera_config.mk --report evidence/adaptation.json
+          git -C work/a55x diff --check
+          git -C work/a55x diff --binary > evidence/a55x-aera.patch
+          test -s evidence/a55x-aera.patch
+          cp work/a55x/{BoardConfig.mk,AndroidProducts.mk,vendorsetup.sh} evidence/
+          git -C work/a55x diff --name-only | tee evidence/changed-files.txt
+          diff -u <(printf '%s\n' AndroidProducts.mk BoardConfig.mk vendorsetup.sh) evidence/changed-files.txt
+          cat > work/test.mk <<'EOF'
+          include work/a55x/BoardConfig.mk
+          include work/recovery/aera_config.mk
+          .PHONY: verify
+          verify:
+          	@test "$(TW_INCLUDE_CRYPTO)" = true
+          	@test "$(TW_INCLUDE_CRYPTO_FBE)" = true
+          	@test "$(TW_INCLUDE_FBE_METADATA_DECRYPT)" = true
+          	@test "$(TW_LOAD_VENDOR_BOOT_MODULES)" = true
+          	@test "$(TW_FRAMERATE)" = 120
+          	@test "$(TW_USE_FSCRYPT_POLICY)" = 2
+          	@test "$(OF_DEFAULT_KEYMASTER_VERSION)" = 4.1
+          	@test "$(OF_NO_REFLASH_CURRENT_ORANGEFOX)" = 1
+          	@test "$(BOARD_INCLUDE_RECOVERY_RAMDISK_IN_VENDOR_BOOT)" = true
+          	@echo 'AERA config translation PASS'
+          EOF
+          make -f work/test.mk verify
+          git -C work/a55x diff --stat
+      - name: Record kernel profile metadata and boot-control behavior for review
+        run: |
+          set -euo pipefail
+          for f in work/a55x/prebuilt/module-sets/*/compatibility.json; do
+            echo "=== $f ==="
+            cat "$f"
+            mkdir -p "evidence/profiles/$(basename "$(dirname "$f")")"
+            cp "$f" "evidence/profiles/$(basename "$(dirname "$f")")/"
+          done
+          cp -r work/a55x/boot_control evidence/
+          cp -r work/a55x/weaver_bridge evidence/
+          cp work/a55x/vendor_ramdisk/{build.mk,platform.mk,Android.bp,module_init.c,module_selector.c} evidence/
+          cp work/a55x/recovery.fstab evidence/
+          grep -nE 'setActiveBootSlot|FirmwareSync|syncFirmware|write|copy|open\\(' work/a55x/boot_control/*.cpp > evidence/boot-control-review.txt || true
+          cat evidence/boot-control-review.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: a55x-aera-adapted-tree-patch
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 14
