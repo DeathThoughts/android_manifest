@@ -1,0 +1,51 @@
+name: A55x source bring-up audit
+on:
+  push:
+    branches: [a55x-bringup]
+    paths: ['.github/workflows/a55x-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch original device tree and known AERA device reference
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git clone --depth=1 https://gitlab.com/OrangeFox/device/a55x.git a55x
+          git clone --depth=1 --branch aera-16.0 https://github.com/AERA-Recovery/android_device_oneplus_dodge-AERA.git dodge
+          git clone --depth=1 --branch aera-16.0 https://github.com/DeathThoughts/android_bootable_recovery.git recovery
+          for tree in a55x dodge recovery; do
+            git -C "$tree" rev-parse HEAD | tee "evidence/$tree.commit"
+          done
+          git -C a55x branch --show-current | tee evidence/a55x.branch
+          git -C a55x ls-files > evidence/a55x-files.txt
+          git -C dodge ls-files > evidence/dodge-files.txt
+          for tree in a55x dodge; do
+            mkdir -p "evidence/$tree"
+            find "$tree" -maxdepth 2 -type f \( -name '*.mk' -o -name '*.sh' -o -name '*.prop' -o -name '*.md' -o -name '*.xml' \) -not -path '*/.git/*' -exec cp --parents '{}' evidence/ \;
+            find "$tree" -type f \( -name '*fstab*' -o -name '*.rc' -o -name '*.te' -o -name '*contexts' -o -name 'manifest*.xml' \) -not -path '*/.git/*' -exec cp --parents '{}' evidence/ \;
+          done
+          cp recovery/aera_config.mk recovery/aera_build.mk evidence/
+          for tree in a55x dodge; do
+            echo "=== $tree BoardConfig ==="
+            cat "$tree/BoardConfig.mk"
+            echo "=== product definitions ==="
+            cat "$tree/AndroidProducts.mk"
+            echo "=== vendor setup ==="
+            test ! -f "$tree/vendorsetup.sh" || cat "$tree/vendorsetup.sh"
+            echo "=== crypto/init/fstab paths ==="
+            grep -Ei 'fstab|keymint|keymaster|gatekeeper|vold|sepolicy|prebuilt|vendor_boot|\.rc$' "evidence/$tree-files.txt" | head -n 160 || true
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: a55x-aera-source-audit
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 14
