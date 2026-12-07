@@ -6,6 +6,8 @@
      The original upstream ancestry remains intact in each aera-16.0 branch.
 -->
 <manifest>
+    <remote name="DeathThoughts" fetch="https://github.com/DeathThoughts" />
+
 
     <!-- Replace AOSP projects with their AERA counterparts -->
     <remove-project name="platform/bootable/recovery" />
@@ -15,13 +17,13 @@
     <remove-project name="platform/external/libfuse" />
 
     <!-- AERA recovery, preserving the complete upstream ancestry. -->
-    <project path="bootable/recovery" name="android_bootable_recovery" remote="AERA" revision="aera-16.0"/>
+    <project path="bootable/recovery" name="android_bootable_recovery" remote="DeathThoughts" revision="aera-16.0"/>
 
     <!-- AERA's LVGL UI engine, Android build module, and GPU extensions. -->
     <project path="external/lvgl" name="android_external_lvgl" remote="AERA" revision="aera-16.0"/>
 
     <!-- AERA vendor build system -->
-    <project path="vendor/recovery" name="android_vendor_recovery" remote="AERA" revision="aera-16.0"/>
+    <project path="vendor/recovery" name="android_vendor_recovery" remote="DeathThoughts" revision="aera-16.0"/>
 
     <!-- AERA-patched sources -->
     <project path="system/core" name="android_system_core" remote="AERA" revision="aera-16.0"/>
