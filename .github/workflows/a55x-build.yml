@@ -116,6 +116,38 @@ jobs:
           git -C device/samsung/a55x diff --check
           git -C device/samsung/a55x diff --binary > "$GITHUB_WORKSPACE/evidence/a55x-aera.patch"
           git -C device/samsung/a55x ls-files -s > "$GITHUB_WORKSPACE/evidence/device-source-files.txt"
+      - name: Reduce Soong memory pressure on standard runner
+        working-directory: source
+        run: |
+          set -euxo pipefail
+          # Leave at least 24 GiB of disk available after allocating the extra swap.
+          available_kib=$(df -Pk . | awk 'NR==2 {print $4}')
+          if [ "$available_kib" -ge $((32*1024*1024)) ]; then
+            sudo fallocate -l 8G /a55x-build.swap
+            sudo chmod 600 /a55x-build.swap
+            sudo mkswap /a55x-build.swap
+            sudo swapon /a55x-build.swap
+          else
+            echo "::warning::Not enough disk for an additional 8 GiB swap; continuing with existing swap and Go memory controls."
+          fi
+          free -m | tee "$GITHUB_WORKSPACE/evidence/memory-before-build.txt"
+          swapon --show | tee -a "$GITHUB_WORKSPACE/evidence/memory-before-build.txt"
+          # soong_build is launched with env -i. Configure the Go runtime in the
+          # host tool itself instead of relying on inherited GOMEMLIMIT/GOGC.
+          # This affects only garbage collection, not module graph semantics.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("build/soong/cmd/soong_build/main.go")
+          s = p.read_text()
+          assert s.count('\t"path/filepath"\n') == 1
+          assert s.count("func main() {\n\tflag.Parse()") == 1
+          assert '"runtime/debug"' not in s
+          s = s.replace('\t"path/filepath"\n', '\t"path/filepath"\n\t"runtime/debug"\n')
+          s = s.replace("func main() {\n\tflag.Parse()", "func main() {\n\t// CI-local runtime tuning, not a change to Android build semantics.\n\tdebug.SetGCPercent(50)\n\tdebug.SetMemoryLimit(12 << 30)\n\tflag.Parse()")
+          p.write_text(s)
+          PY
+          git -C build/soong diff --check
+          git -C build/soong diff -- cmd/soong_build/main.go | tee "$GITHUB_WORKSPACE/evidence/soong-memory-tuning.patch"
       - name: Compile AERA for A55x
         working-directory: source
         run: |
@@ -147,7 +179,7 @@ jobs:
           (
             while true; do
               report_resources
-              sleep 60
+              sleep 30
             done
           ) > >(tee "$GITHUB_WORKSPACE/evidence/build-resources.log") 2>&1 &
           monitor_pid=$!
