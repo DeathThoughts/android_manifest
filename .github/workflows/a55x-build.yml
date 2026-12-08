@@ -12,7 +12,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 350
+    timeout-minutes: 360
     env:
       USE_CCACHE: '0'
       CCACHE_DISABLE: '1'
@@ -130,7 +130,34 @@ jobs:
           fi
           test "$TARGET_PRODUCT" = twrp_a55x
           test "$TARGET_BUILD_VARIANT" = eng
-          m -j4 adbd vendorbootimage 2>&1 | tee "$GITHUB_WORKSPACE/evidence/build.log"
+          # Single build job; retain live resource samples even if the build stalls.
+          report_resources() {
+            date -u '+%Y-%m-%dT%H:%M:%SZ'
+            free -m
+            df -h .
+            df -i .
+            for f in memory.current memory.max memory.events; do
+              if [ -r "/sys/fs/cgroup/$f" ]; then
+                echo "=== $f ==="
+                cat "/sys/fs/cgroup/$f"
+              fi
+            done
+            ps -eo pid,comm,rss --sort=-rss | sed -n '1,9p'
+          }
+          (
+            while true; do
+              report_resources
+              sleep 60
+            done
+          ) > >(tee "$GITHUB_WORKSPACE/evidence/build-resources.log") 2>&1 &
+          monitor_pid=$!
+          cleanup() {
+            kill "$monitor_pid" 2>/dev/null || true
+            wait "$monitor_pid" 2>/dev/null || true
+            report_resources | tee -a "$GITHUB_WORKSPACE/evidence/build-resources.log"
+          }
+          trap cleanup EXIT
+          m -j1 adbd vendorbootimage 2>&1 | tee "$GITHUB_WORKSPACE/evidence/build.log"
       - name: Verify vendor_boot image format and size
         working-directory: source
         run: |
