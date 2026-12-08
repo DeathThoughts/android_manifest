@@ -54,6 +54,21 @@ jobs:
           git -C device/samsung/a55x checkout --detach FETCH_HEAD
           test "$(git -C bootable/recovery rev-parse HEAD)" = 1cabc50919d2587ba986f679f946f52963130fc1
           python3 "$GITHUB_WORKSPACE/tools/a55x/adapt-tree.py" device/samsung/a55x bootable/recovery/aera_config.mk --report "$GITHUB_WORKSPACE/evidence/adaptation.json"
+          # Android 16 retains the developer GSI key product under its current name.
+          # Only migrate the existing inheritance; do not add new AVB keys.
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          p = Path("device/samsung/a55x/device.mk")
+          assert hashlib.sha256(p.read_bytes()).hexdigest() == "feb6bba550aa14ded44dbb5d30bed7f829016258d1552ef2fca561d1ab3e06e0"
+          old = "$(SRC_TARGET_DIR)/product/gsi_keys.mk"
+          new = "$(SRC_TARGET_DIR)/product/developer_gsi_keys.mk"
+          assert not Path("build/make/target/product/gsi_keys.mk").exists()
+          assert Path("build/make/target/product/developer_gsi_keys.mk").is_file()
+          s = p.read_text()
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new))
+          PY
           git -C device/samsung/a55x diff --check
           git -C device/samsung/a55x diff --binary > "$GITHUB_WORKSPACE/evidence/a55x-aera.patch"
           git -C device/samsung/a55x ls-files -s > "$GITHUB_WORKSPACE/evidence/device-source-files.txt"
@@ -62,7 +77,15 @@ jobs:
         run: |
           set -eo pipefail
           source build/envsetup.sh
-          lunch twrp_a55x-bp2a-eng 2>&1 | tee "$GITHUB_WORKSPACE/evidence/lunch.log"
+          # Keep lunch's exported product variables in the current shell.
+          if lunch twrp_a55x-bp2a-eng > "$GITHUB_WORKSPACE/evidence/lunch.log" 2>&1; then
+            cat "$GITHUB_WORKSPACE/evidence/lunch.log"
+          else
+            cat "$GITHUB_WORKSPACE/evidence/lunch.log"
+            exit 1
+          fi
+          test "$TARGET_PRODUCT" = twrp_a55x
+          test "$TARGET_BUILD_VARIANT" = eng
           m -j4 adbd vendorbootimage 2>&1 | tee "$GITHUB_WORKSPACE/evidence/build.log"
       - name: Verify vendor_boot image format and size
         working-directory: source
